@@ -8,10 +8,8 @@ from instinct.admin import (
     reports_router,
     status_router,
 )
-import time
 import uuid
 import os
-from copy import deepcopy
 from typing import List, Optional
 from datetime import date, datetime
 import dotenv
@@ -66,10 +64,10 @@ app.add_middleware(
 
 _db: Optional[SupabaseQueries] = None
 
-# Public club reads can be a minute stale; scrapes land a few times a day.
-PUBLIC_READ_TTL_S = 90
-PUBLIC_READ_CACHE_CONTROL = f"public, max-age={PUBLIC_READ_TTL_S}"
-_public_read_cache: dict[str, tuple[float, object]] = {}
+# Browsers and CDNs may reuse a public club read for this long. The API
+# itself still hits Postgres on every request; there is no in-process cache.
+PUBLIC_READ_MAX_AGE_S = 90
+PUBLIC_READ_CACHE_CONTROL = f"public, max-age={PUBLIC_READ_MAX_AGE_S}"
 
 
 def get_db() -> SupabaseQueries:
@@ -82,27 +80,6 @@ def get_db() -> SupabaseQueries:
     if _db is None:
         _db = SupabaseQueries()
     return _db
-
-
-def clear_public_read_cache() -> None:
-    """Drop in-process public club reads. Tests call this between cases."""
-    _public_read_cache.clear()
-
-
-def _public_read_get(key: str):
-    hit = _public_read_cache.get(key)
-    if hit is None:
-        return None
-    stored_at, value = hit
-    if time.monotonic() - stored_at >= PUBLIC_READ_TTL_S:
-        _public_read_cache.pop(key, None)
-        return None
-    return deepcopy(value)
-
-
-def _public_read_set(key: str, value):
-    _public_read_cache[key] = (time.monotonic(), deepcopy(value))
-    return value
 
 
 def _mark_public_read(response: Response) -> None:
@@ -228,11 +205,6 @@ def list_clubs(
     ),
 ):
     """Get a paginated list of clubs, optionally filtered by category."""
-    cache_key = f"club-list:{page}:{limit}:{category or ''}"
-    cached = _public_read_get(cache_key)
-    if cached is not None:
-        _mark_public_read(response)
-        return cached
     try:
         # Calculate offset
         offset = (page - 1) * limit
@@ -243,15 +215,14 @@ def list_clubs(
         # Determine if there are more pages
         has_more = result["total"] > (offset + limit)
 
-        payload = {
+        _mark_public_read(response)
+        return {
             "total": result["total"],
             "results": result["clubs"],
             "hasMore": has_more,
             "page": page,
             "pages": (result["total"] + limit - 1) // limit,
         }
-        _mark_public_read(response)
-        return _public_read_set(cache_key, payload)
 
     except Exception as e:
         import traceback
@@ -265,11 +236,6 @@ def list_clubs(
 @app.get("/club/{instagram_handle}")
 def get_club_data(instagram_handle: str, response: Response):
     """Get detailed information about a specific club."""
-    cache_key = f"club-detail:{instagram_handle}"
-    cached = _public_read_get(cache_key)
-    if cached is not None:
-        _mark_public_read(response)
-        return cached
     try:
         club = get_db().get_club_by_instagram(instagram_handle)
         if not club:
@@ -288,7 +254,7 @@ def get_club_data(instagram_handle: str, response: Response):
             club["profile_image_path"] = None
 
         _mark_public_read(response)
-        return _public_read_set(cache_key, club)
+        return club
     except HTTPException as http_e:
         raise http_e
     except Exception as e:
@@ -319,11 +285,6 @@ def get_club_posts(
     limit: int = Query(20, ge=1, le=100, description="Number of posts per page"),
 ):
     """Get one page of a club's posts, newest first."""
-    cache_key = f"club-posts:{instagram_handle}:{page}:{limit}"
-    cached = _public_read_get(cache_key)
-    if cached is not None:
-        _mark_public_read(response)
-        return cached
     try:
         # Check if club exists
         club = get_db().get_club_by_instagram(instagram_handle)
@@ -344,7 +305,8 @@ def get_club_posts(
         for post in posts:
             add_post_image_url(post)
 
-        payload = {
+        _mark_public_read(response)
+        return {
             "count": len(posts),
             "total": result["total"],
             "results": posts,
@@ -352,8 +314,6 @@ def get_club_posts(
             "page": page,
             "pages": (result["total"] + limit - 1) // limit,
         }
-        _mark_public_read(response)
-        return _public_read_set(cache_key, payload)
     except HTTPException as http_e:
         raise http_e
     except Exception as e:
@@ -430,15 +390,6 @@ def get_club_events(
     ),
 ):
     """Get events for a specific club."""
-    cache_key = (
-        f"club-events:{instagram_handle}:"
-        f"{start_date.isoformat() if start_date else ''}:"
-        f"{end_date.isoformat() if end_date else ''}"
-    )
-    cached = _public_read_get(cache_key)
-    if cached is not None:
-        _mark_public_read(response)
-        return cached
     try:
         # Check if club exists
         club = get_db().get_club_by_instagram(instagram_handle)
@@ -467,9 +418,8 @@ def get_club_events(
 
             filtered_events.append(event)
 
-        payload = {"count": len(filtered_events), "results": filtered_events}
         _mark_public_read(response)
-        return _public_read_set(cache_key, payload)
+        return {"count": len(filtered_events), "results": filtered_events}
     except HTTPException as http_e:
         raise http_e
     except Exception as e:

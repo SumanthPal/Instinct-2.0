@@ -1,4 +1,4 @@
-"""Public club reads send Cache-Control and reuse a short in-process cache."""
+"""Public club reads send Cache-Control; the API itself does not cache."""
 
 from types import SimpleNamespace
 
@@ -12,7 +12,7 @@ CLUB = {
     "instagram_handle": "acm",
     "profile_image_path": None,
 }
-CACHE = f"public, max-age={server.PUBLIC_READ_TTL_S}"
+CACHE = f"public, max-age={server.PUBLIC_READ_MAX_AGE_S}"
 
 
 def fake_db(monkeypatch, **methods):
@@ -55,9 +55,9 @@ def test_public_club_reads_send_cache_control(monkeypatch):
         assert second.headers["cache-control"] == CACHE
         assert second.json() == first.json()
 
-    # Club detail is also loaded by the posts and events routes, so those
-    # two hits are extra; the cached second request must not add more.
-    assert calls == {"list": 1, "club": 3, "posts": 1, "events": 1}
+    # Each request still hits the database: Cache-Control is for clients,
+    # not an in-process store. Posts and events also load the club row.
+    assert calls == {"list": 2, "club": 6, "posts": 2, "events": 2}
 
 
 def test_missing_club_and_health_are_not_cached(monkeypatch):
@@ -70,34 +70,3 @@ def test_missing_club_and_health_are_not_cached(monkeypatch):
     assert "cache-control" not in missing.headers
     assert health.status_code == 200
     assert "cache-control" not in health.headers
-
-
-def test_cache_expires_after_ttl(monkeypatch):
-    hits = {"n": 0}
-
-    def get_club_by_instagram(handle):
-        hits["n"] += 1
-        return dict(CLUB)
-
-    client = fake_db(monkeypatch, get_club_by_instagram=get_club_by_instagram)
-    clock = {"now": 1000.0}
-    monkeypatch.setattr(server.time, "monotonic", lambda: clock["now"])
-
-    assert client.get("/club/acm").status_code == 200
-    clock["now"] += server.PUBLIC_READ_TTL_S - 1
-    assert client.get("/club/acm").status_code == 200
-    assert hits["n"] == 1
-
-    clock["now"] += 2
-    assert client.get("/club/acm").status_code == 200
-    assert hits["n"] == 2
-
-
-def test_cached_club_payload_is_isolated_from_caller_mutation(monkeypatch):
-    client = fake_db(monkeypatch, get_club_by_instagram=lambda handle: dict(CLUB))
-
-    first = client.get("/club/acm").json()
-    first["name"] = "mutated"
-    second = client.get("/club/acm").json()
-
-    assert second["name"] == "ACM"
