@@ -64,6 +64,11 @@ app.add_middleware(
 
 _db: Optional[SupabaseQueries] = None
 
+# Browsers and CDNs may reuse a public club read for this long. The API
+# itself still hits Postgres on every request; there is no in-process cache.
+PUBLIC_READ_MAX_AGE_S = 90
+PUBLIC_READ_CACHE_CONTROL = f"public, max-age={PUBLIC_READ_MAX_AGE_S}"
+
 
 def get_db() -> SupabaseQueries:
     """Shared SupabaseQueries instance, created on first request.
@@ -75,6 +80,10 @@ def get_db() -> SupabaseQueries:
     if _db is None:
         _db = SupabaseQueries()
     return _db
+
+
+def _mark_public_read(response: Response) -> None:
+    response.headers["Cache-Control"] = PUBLIC_READ_CACHE_CONTROL
 
 
 class Club(BaseModel):
@@ -188,6 +197,7 @@ async def health_check():
 
 @app.get("/club")
 def list_clubs(
+    response: Response,
     page: int = Query(1, description="Page number, starting from 1"),
     limit: int = Query(20, description="Number of clubs per page"),
     category: Optional[str] = Query(
@@ -205,7 +215,7 @@ def list_clubs(
         # Determine if there are more pages
         has_more = result["total"] > (offset + limit)
 
-        # Return the response
+        _mark_public_read(response)
         return {
             "total": result["total"],
             "results": result["clubs"],
@@ -224,7 +234,7 @@ def list_clubs(
 
 
 @app.get("/club/{instagram_handle}")
-def get_club_data(instagram_handle: str):
+def get_club_data(instagram_handle: str, response: Response):
     """Get detailed information about a specific club."""
     try:
         club = get_db().get_club_by_instagram(instagram_handle)
@@ -243,6 +253,7 @@ def get_club_data(instagram_handle: str):
             # A stale "NULL" path would otherwise reach the frontend as a src.
             club["profile_image_path"] = None
 
+        _mark_public_read(response)
         return club
     except HTTPException as http_e:
         raise http_e
@@ -269,6 +280,7 @@ def add_post_image_url(post: dict) -> dict:
 @app.get("/club/{instagram_handle}/posts")
 def get_club_posts(
     instagram_handle: str,
+    response: Response,
     page: int = Query(1, ge=1, description="Page number, starting from 1"),
     limit: int = Query(20, ge=1, le=100, description="Number of posts per page"),
 ):
@@ -293,6 +305,7 @@ def get_club_posts(
         for post in posts:
             add_post_image_url(post)
 
+        _mark_public_read(response)
         return {
             "count": len(posts),
             "total": result["total"],
@@ -368,6 +381,7 @@ def get_posts_for_clubs(
 @app.get("/club/{instagram_handle}/events")
 def get_club_events(
     instagram_handle: str,
+    response: Response,
     start_date: Optional[datetime] = Query(
         None, description="Filter events after this date"
     ),
@@ -404,6 +418,7 @@ def get_club_events(
 
             filtered_events.append(event)
 
+        _mark_public_read(response)
         return {"count": len(filtered_events), "results": filtered_events}
     except HTTPException as http_e:
         raise http_e

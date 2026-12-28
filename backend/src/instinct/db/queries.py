@@ -102,13 +102,23 @@ class SupabaseQueries:
     ) -> Optional[Dict]:
         """Find a club by handle, ignoring case and a leading @.
 
-        Matching case-insensitively finds older rows stored as e.g.
-        "BlockchainUCI", so a scrape updates that row instead of inserting a
-        duplicate club.
+        New rows store a lowercase handle, so an exact match uses the unique
+        clubs_instagram_handle_key index. Older mixed-case rows still match
+        through a fallback ilike, which a scrape needs so it updates that row
+        instead of inserting a duplicate club.
         """
         handle = normalize_handle(instagram_handle)
         if not handle:
             return None
+        exact = (
+            self.supabase.table("clubs")
+            .select(columns)
+            .eq("instagram_handle", handle)
+            .limit(1)
+            .execute()
+        )
+        if exact.data:
+            return exact.data[0]
         response = (
             self.supabase.table("clubs")
             .select(columns)
