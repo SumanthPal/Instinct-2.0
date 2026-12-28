@@ -13,3 +13,13 @@ def no_control_tables(monkeypatch, tmp_path):
     monkeypatch.setattr(scraper_control, "start_run", lambda trigger="scheduled": None)
     monkeypatch.setattr(scraper_control, "finish_run", lambda run_id, **kw: None)
     monkeypatch.setattr(scraper_control, "interrupt_reason", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def clear_public_club_cache():
+    """Public club reads are cached in-process; isolate each test."""
+    from instinct.server import clear_public_read_cache
+
+    clear_public_read_cache()
+    yield
+    clear_public_read_cache()
